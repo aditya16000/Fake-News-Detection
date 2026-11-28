@@ -1,0 +1,16 @@
+# Dataset
+*.csv
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Virtual environments
+venv/
+env/
+
+# Mac system files
+.DS_Store
+
+# Keep trained model files
+!models/*.pkl
