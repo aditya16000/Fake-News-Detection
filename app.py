@@ -1,216 +1,92 @@
-
-"""
-Flask Backend for Fake News Detection
-"""
-
+"""Flask web application for Fake News Detection."""
+import json, os, joblib
 from flask import Flask, render_template, request, jsonify
-import joblib
-import re
-import string
-import os
+from model_training import preprocess_text
 
 app = Flask(__name__)
-
-# Model paths
-MODEL_PATH = "models/fake_news_model.pkl"
-VECTORIZER_PATH = "models/tfidf_vectorizer.pkl"
-
-# Load trained model and vectorizer
-print("Loading model and vectorizer...")
-
-if not os.path.exists(MODEL_PATH):
-    raise FileNotFoundError(f"Model not found: {MODEL_PATH}")
-
-if not os.path.exists(VECTORIZER_PATH):
-    raise FileNotFoundError(
-        f"Vectorizer not found: {VECTORIZER_PATH}"
-    )
-
-model = joblib.load(MODEL_PATH)
-vectorizer = joblib.load(VECTORIZER_PATH)
-
-print("Model and vectorizer loaded successfully!")
-
-
-def preprocess_text(text):
-    """
-    Text preprocessing.
-    Must match model_training.py
-    """
-
-    text = str(text).lower()
-
-    # Remove URLs
-    text = re.sub(r"https?://\S+|www\.\S+", "", text)
-
-    # Remove HTML tags
-    text = re.sub(r"<.*?>", "", text)
-
-    # Remove punctuation
-    text = text.translate(
-        str.maketrans("", "", string.punctuation)
-    )
-
-    # Remove numbers
-    text = re.sub(r"\d+", "", text)
-
-    # Remove extra whitespace
-    text = re.sub(r"\s+", " ", text).strip()
-
-    return text
+MODEL_PATH, VECTORIZER_PATH = "models/fake_news_model.pkl", "models/tfidf_vectorizer.pkl"
+META_PATH, REDUCER_PATH = "models/model_metadata.json", "models/feature_reducer.pkl"
+if not os.path.isfile(MODEL_PATH) or not os.path.isfile(VECTORIZER_PATH):
+    raise FileNotFoundError("Trained model files missing. Run: python model_training.py")
+model, vectorizer = joblib.load(MODEL_PATH), joblib.load(VECTORIZER_PATH)
+metadata = {}
+if os.path.isfile(META_PATH):
+    with open(META_PATH, encoding="utf-8") as f: metadata = json.load(f)
+uses_svd = bool(metadata.get("uses_svd", False))
+reducer = joblib.load(REDUCER_PATH) if uses_svd and os.path.isfile(REDUCER_PATH) else None
+if uses_svd and reducer is None:
+    raise FileNotFoundError("Selected model requires feature_reducer.pkl. Retrain using model_training.py.")
 
 
 def predict_news(text):
-    """
-    Predict whether news is fake or real.
-    """
-
-    cleaned_text = preprocess_text(text)
-
-    # Convert text into TF-IDF features
-    text_vectorized = vectorizer.transform([cleaned_text])
-
-    # Predict label
-    prediction = model.predict(text_vectorized)[0]
-
-    # Calculate confidence
+    cleaned = preprocess_text(text)
+    features = vectorizer.transform([cleaned])
+    if uses_svd: features = reducer.transform(features)
+    label = int(model.predict(features)[0])
     if hasattr(model, "predict_proba"):
-        probabilities = model.predict_proba(text_vectorized)[0]
-        confidence = float(max(probabilities) * 100)
+        confidence = float(max(model.predict_proba(features)[0]) * 100)
     else:
-        confidence = 0.0
-
-    result = {
-        "prediction": "FAKE" if prediction == 1 else "REAL",
-        "confidence": round(confidence, 2),
-        "label": int(prediction)
-    }
-
-    return result
+        import math
+        margin = abs(float(model.decision_function(features)[0]))
+        confidence = 100.0 / (1.0 + math.exp(-min(margin, 30)))
+    return {"prediction": "FAKE" if label == 1 else "REAL",
+            "confidence": round(confidence, 2), "label": label,
+            "model_name": metadata.get("best_model", type(model).__name__)}
 
 
 @app.route("/")
 def home():
-    """Homepage"""
-
     return render_template("index.html")
 
 
 @app.route("/predict", methods=["POST"])
 def predict():
-    """Prediction endpoint"""
-
     try:
         data = request.get_json(silent=True) or {}
-
-        news_text = data.get("text", "")
-
-        if not isinstance(news_text, str):
-            return jsonify({
-                "error": "News text must be a string"
-            }), 400
-
-        if len(news_text.strip()) < 10:
-            return jsonify({
-                "error": "Please enter at least 10 characters"
-            }), 400
-
-        result = predict_news(news_text)
-
-        result["text_length"] = len(news_text)
-        result["word_count"] = len(news_text.split())
-
+        text = data.get("text", "")
+        if not isinstance(text, str): return jsonify({"error": "News text must be a string"}), 400
+        if len(text.strip()) < 10: return jsonify({"error": "Please enter at least 10 characters"}), 400
+        result = predict_news(text)
+        result.update({"text_length": len(text), "word_count": len(text.split())})
         return jsonify(result)
-
-    except Exception as e:
-        return jsonify({
-            "error": f"Prediction failed: {str(e)}"
-        }), 500
+    except Exception as exc:
+        app.logger.exception("Prediction failed")
+        return jsonify({"error": f"Prediction failed: {exc}"}), 500
 
 
 @app.route("/analyze", methods=["POST"])
 def analyze():
-    """Detailed news analysis endpoint"""
-
     try:
         data = request.get_json(silent=True) or {}
-
-        news_text = data.get("text", "")
-
-        if not isinstance(news_text, str) or not news_text.strip():
-            return jsonify({
-                "error": "Please provide news text"
-            }), 400
-
-        result = predict_news(news_text)
-
-        cleaned = preprocess_text(news_text)
-
-        text_features = vectorizer.transform([cleaned])
-
-        feature_names = vectorizer.get_feature_names_out()
-        feature_array = text_features.toarray()[0]
-
-        top_indices = feature_array.argsort()[-10:][::-1]
-
-        top_features = [
-            {
-                "word": feature_names[i],
-                "score": round(float(feature_array[i]), 4)
-            }
-            for i in top_indices
-            if feature_array[i] > 0
-        ]
-
-        analysis = {
-            "prediction": result["prediction"],
-            "confidence": result["confidence"],
-            "label": result["label"],
-
-            "statistics": {
-                "original_length": len(news_text),
-                "cleaned_length": len(cleaned),
-                "word_count": len(news_text.split()),
-                "cleaned_word_count": len(cleaned.split()),
-                "unique_words": len(set(cleaned.split()))
-            },
-
-            "top_features": top_features,
-
-            "cleaned_text": (
-                cleaned[:500] + "..."
-                if len(cleaned) > 500
-                else cleaned
-            )
-        }
-
-        return jsonify(analysis)
-
-    except Exception as e:
-        return jsonify({
-            "error": str(e)
-        }), 500
+        text = data.get("text", "")
+        if not isinstance(text, str) or not text.strip():
+            return jsonify({"error": "Please provide news text"}), 400
+        result = predict_news(text)
+        cleaned = preprocess_text(text)
+        vector = vectorizer.transform([cleaned])
+        names, values = vectorizer.get_feature_names_out(), vector.toarray()[0]
+        indices = values.argsort()[-10:][::-1]
+        return jsonify({**result,
+            "statistics": {"original_length": len(text), "cleaned_length": len(cleaned),
+                "word_count": len(text.split()), "cleaned_word_count": len(cleaned.split()),
+                "unique_words": len(set(cleaned.split()))},
+            "top_features": [{"word": names[i], "score": round(float(values[i]), 4)}
+                             for i in indices if values[i] > 0],
+            "cleaned_text": cleaned[:500] + ("..." if len(cleaned) > 500 else "")})
+    except Exception as exc:
+        app.logger.exception("Analysis failed")
+        return jsonify({"error": str(exc)}), 500
 
 
-@app.route("/health", methods=["GET"])
+@app.route("/health")
 def health():
-    """Check whether the application is running"""
-
-    return jsonify({
-        "status": "healthy",
-        "model_loaded": model is not None,
-        "vectorizer_loaded": vectorizer is not None
-    })
+    return jsonify({"status": "healthy", "model_loaded": model is not None,
+        "vectorizer_loaded": vectorizer is not None,
+        "selected_model": metadata.get("best_model", type(model).__name__)})
 
 
 if __name__ == "__main__":
-
-    print("\nStarting Fake News Detection Server...")
-    print("Open http://127.0.0.1:5000 in your browser")
-    print("Press CTRL+C to stop the server\n")
-
-    app.run(
-        debug=True,
-        host="127.0.0.1",
-        port=5000
-    )
+    print("Fake News Detection server: http://127.0.0.1:5000")
+    print("Selected model:", metadata.get("best_model", type(model).__name__))
+    print("Press CTRL+C to stop.")
+    app.run(debug=True, host="127.0.0.1", port=5000)
